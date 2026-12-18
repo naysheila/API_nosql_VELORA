@@ -8,6 +8,7 @@ instance/
 
 # Environment variables file
 .env
+.venv
 
 # IDE files
 .vscode/

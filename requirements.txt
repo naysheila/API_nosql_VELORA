@@ -1,4 +1,5 @@
-Flask
+fastapi
+uvicorn[standard]
 pymongo
 python-dotenv
-bson
+pydantic

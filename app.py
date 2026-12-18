@@ -1,86 +1,243 @@
-"""Small apps to demonstrate endpoints with basic feature - CRUD in MongoDB"""
 import os
-from flask import Flask, request, jsonify
-from pymongo import MongoClient
+from datetime import datetime, timezone
+from typing import List, Optional, Literal
+
+from bson import ObjectId
 from dotenv import load_dotenv
-from bson import ObjectId, json_util
+from fastapi import FastAPI, HTTPException, status
+from pydantic import BaseModel, Field
+from pymongo import MongoClient
 
-# Load environment variables from the .env file
+# Load konfigurasi dari file .env milikmu
 load_dotenv()
-app = Flask(__name__)
 
-mongodb_connection_addr = os.environ.get("MONGODB_CONNECTION", "mongodb://localhost:27017/")
-db_name = os.environ.get("DATABASE_NAME", "db_library")
-if not db_name:
-    raise ValueError("The DATABASE_NAME environment variable is not set or is empty.")
+MONGODB_CONNECTION = os.getenv("MONGODB_CONNECTION")
+DATABASE_NAME = os.getenv("DATABASE_NAME")
 
-# Connect to MongoDB
-print(f'Connect to {mongodb_connection_addr}...')
-client = MongoClient(mongodb_connection_addr)
+if not MONGODB_CONNECTION or not DATABASE_NAME:
+    raise ValueError("MONGODB_CONNECTION atau DATABASE_NAME belum diatur di file .env")
 
-db = client[db_name]  # connect and use database
-collection = db['books']  # use collections object
+client = MongoClient(MONGODB_CONNECTION)
+db = client[DATABASE_NAME]
+
+# 5 Collection (hybrid: goals_savings di-embed ke dalam goals)
+users_col = db["users"]
+categories_col = db["categories"]
+goals_col = db["goals"]
+transactions_col = db["transactions"]
+budgets_col = db["budget_allocations"]
+
+app = FastAPI(title="API Manajemen Keuangan (MongoDB)", version="1.0.0")
 
 
-# Test API Health
-@app.route('/check')
-def hello():
-    """Endpoint for check database connection"""
+# ---------- Helper ----------
+def parse_object_id(id_str: str) -> ObjectId:
+    if not ObjectId.is_valid(id_str):
+        raise HTTPException(status_code=400, detail=f"Format ObjectId tidak valid: {id_str}")
+    return ObjectId(id_str)
+
+
+def serialize_doc(doc: dict) -> dict:
+    """Konversi ObjectId ke string agar bisa di-return sebagai JSON."""
+    if not doc:
+        return doc
+    doc["_id"] = str(doc["_id"])
+    for key, value in doc.items():
+        if isinstance(value, ObjectId):
+            doc[key] = str(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    for k, v in item.items():
+                        if isinstance(v, ObjectId):
+                            item[k] = str(v)
+    return doc
+
+
+# ---------- Pydantic Models ----------
+class UserCreate(BaseModel):
+    name: str
+    email: str
+    password_hash: str
+
+
+class CategoryCreate(BaseModel):
+    user_id: str
+    name: str
+    type: Literal["income", "expense"]
+
+
+class GoalSavingCreate(BaseModel):
+    amount: float = Field(gt=0)
+    note: Optional[str] = ""
+
+
+class GoalCreate(BaseModel):
+    user_id: str
+    title: str
+    target_amount: float = Field(gt=0)
+    deadline: Optional[str] = None
+    status: Literal["active", "completed", "cancelled"] = "active"
+
+
+class TransactionCreate(BaseModel):
+    user_id: str
+    category_id: str
+    type: Literal["income", "expense"]
+    amount: float = Field(gt=0)
+    description: Optional[str] = ""
+    date: str  # contoh: "2026-12-18"
+
+
+class BudgetAllocationCreate(BaseModel):
+    user_id: str
+    category_id: str
+    month: str  # contoh: "2026-12"
+    limit_amount: float = Field(gt=0)
+    spent_amount: float = Field(default=0, ge=0)
+
+
+# ---------- Health Check ----------
+@app.get("/check")
+def check_health():
     try:
-        # The `ping` method checks the health of the connection
-        client.admin.command('ping')
-        return jsonify({"message": "MongoDB connection is healthy."})
+        client.admin.command("ping")
+        return {
+            "message": "MongoDB connection is healthy.",
+            "database": DATABASE_NAME,
+            "collections": db.list_collection_names(),
+        }
     except Exception as e:
-        return jsonify(f"MongoDB connection error: {e}")
+        raise HTTPException(status_code=500, detail=f"MongoDB connection error: {e}")
 
-# Create
-@app.route('/create', methods=['POST'])
-def create():
-    """Endpoint for insert data"""
-    data = request.get_json()
 
-    # Insert data into MongoDB
-    result = collection.insert_one(data)
+# ---------- USERS ----------
+@app.post("/users", status_code=status.HTTP_201_CREATED)
+def create_user(payload: UserCreate):
+    doc = payload.model_dump()
+    doc["created_at"] = datetime.now(timezone.utc).isoformat()
+    result = users_col.insert_one(doc)
+    return {"message": "User created", "id": str(result.inserted_id)}
 
-    return jsonify({"message": "Document created successfully", "id": str(result.inserted_id)})
 
-# Read
-@app.route('/read')
-def read():
-    """Endpoint for read data"""
-    # Retrieve all documents from MongoDB
-    # db.books.find()
-    records = collection.find().sort("_id", -1)
-    data = list(records)
+@app.get("/users")
+def list_users():
+    return [serialize_doc(d) for d in users_col.find().sort("_id", -1)]
 
-    # Serialize BSON types using json_util
-    json_data = json_util.dumps(data)
-    return json_data
 
-# Update
-@app.route('/update/<id>', methods=['PUT'])
-def update(id):
-    """Endpoint for update data"""
-    data = request.get_json()
-    print(f'Update for books _id : {id}')
-    # Update data in MongoDB
-    result = collection.update_one({"_id": ObjectId(id)}, {"$set": data})
-    print(result)
-    if result.modified_count > 0:
-        return jsonify({"message": "Document updated successfully"})
-    else:
-        return jsonify({"message": "Query Executed, No Document Updated"})
+# ---------- CATEGORIES ----------
+@app.post("/categories", status_code=status.HTTP_201_CREATED)
+def create_category(payload: CategoryCreate):
+    doc = payload.model_dump()
+    doc["user_id"] = parse_object_id(payload.user_id)
+    doc["created_at"] = datetime.now(timezone.utc).isoformat()
+    result = categories_col.insert_one(doc)
+    return {"message": "Category created", "id": str(result.inserted_id)}
 
-# Delete
-@app.route('/delete/<id>', methods=['DELETE'])
-def delete(id):
-    """Endpoint for delete data"""
-    # Delete data from MongoDB
-    result = collection.delete_one({"_id": ObjectId(id)})
-    if result.deleted_count > 0:
-        return jsonify({"message": "Document deleted successfully"})
-    else:
-        return jsonify({"message": "Document not found"})
 
-if __name__ == '__main__':
-    app.run(debug=True)
+@app.get("/categories")
+def list_categories(user_id: Optional[str] = None):
+    query = {"user_id": parse_object_id(user_id)} if user_id else {}
+    return [serialize_doc(d) for d in categories_col.find(query).sort("_id", -1)]
+
+
+# ---------- GOALS (Hybrid: goals_savings di-embed) ----------
+@app.post("/goals", status_code=status.HTTP_201_CREATED)
+def create_goal(payload: GoalCreate):
+    doc = payload.model_dump()
+    doc["user_id"] = parse_object_id(payload.user_id)
+    doc["current_amount"] = 0.0
+    doc["savings_history"] = []  # Array embedded pengganti tabel goals_savings
+    doc["created_at"] = datetime.now(timezone.utc).isoformat()
+    result = goals_col.insert_one(doc)
+    return {"message": "Goal created", "id": str(result.inserted_id)}
+
+
+@app.get("/goals")
+def list_goals(user_id: Optional[str] = None):
+    query = {"user_id": parse_object_id(user_id)} if user_id else {}
+    return [serialize_doc(d) for d in goals_col.find(query).sort("_id", -1)]
+
+
+@app.post("/goals/{goal_id}/savings", status_code=status.HTTP_201_CREATED)
+def add_goal_saving(goal_id: str, payload: GoalSavingCreate):
+    oid = parse_object_id(goal_id)
+    saving_entry = {
+        "saving_id": ObjectId(),
+        "amount": payload.amount,
+        "note": payload.note,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    # Atomik: tambah riwayat ke array + tambahkan nominal ke current_amount
+    result = goals_col.update_one(
+        {"_id": oid},
+        {
+            "$push": {"savings_history": saving_entry},
+            "$inc": {"current_amount": payload.amount},
+        },
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Goal tidak ditemukan")
+    return {
+        "message": "Goal saving added (embedded)",
+        "saving_id": str(saving_entry["saving_id"]),
+    }
+
+
+@app.delete("/goals/{goal_id}")
+def delete_goal(goal_id: str):
+    result = goals_col.delete_one({"_id": parse_object_id(goal_id)})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Goal tidak ditemukan")
+    return {"message": "Goal deleted"}
+
+
+# ---------- TRANSACTIONS ----------
+@app.post("/transactions", status_code=status.HTTP_201_CREATED)
+def create_transaction(payload: TransactionCreate):
+    doc = payload.model_dump()
+    doc["user_id"] = parse_object_id(payload.user_id)
+    doc["category_id"] = parse_object_id(payload.category_id)
+    doc["created_at"] = datetime.now(timezone.utc).isoformat()
+    result = transactions_col.insert_one(doc)
+    return {"message": "Transaction created", "id": str(result.inserted_id)}
+
+
+@app.get("/transactions")
+def list_transactions(user_id: Optional[str] = None):
+    query = {"user_id": parse_object_id(user_id)} if user_id else {}
+    return [serialize_doc(d) for d in transactions_col.find(query).sort("_id", -1)]
+
+
+@app.delete("/transactions/{transaction_id}")
+def delete_transaction(transaction_id: str):
+    result = transactions_col.delete_one({"_id": parse_object_id(transaction_id)})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Transaction tidak ditemukan")
+    return {"message": "Transaction deleted"}
+
+
+# ---------- BUDGET ALLOCATIONS ----------
+@app.post("/budgets", status_code=status.HTTP_201_CREATED)
+def create_budget(payload: BudgetAllocationCreate):
+    doc = payload.model_dump()
+    doc["user_id"] = parse_object_id(payload.user_id)
+    doc["category_id"] = parse_object_id(payload.category_id)
+    doc["created_at"] = datetime.now(timezone.utc).isoformat()
+    result = budgets_col.insert_one(doc)
+    return {"message": "Budget allocation created", "id": str(result.inserted_id)}
+
+
+@app.get("/budgets")
+def list_budgets(user_id: Optional[str] = None, month: Optional[str] = None):
+    query = {}
+    if user_id:
+        query["user_id"] = parse_object_id(user_id)
+    if month:
+        query["month"] = month
+    return [serialize_doc(d) for d in budgets_col.find(query).sort("_id", -1)]
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app:app", host="127.0.0.1", port=5001, reload=True)
