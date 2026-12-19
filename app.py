@@ -54,7 +54,7 @@ def serialize_doc(doc: dict) -> dict:
     return doc
 
 
-# ---------- Pydantic Models ----------
+# ---------- Aturan Data (pydantic punya) ----------
 class UserCreate(BaseModel):
     name: str
     email: str
@@ -78,6 +78,12 @@ class GoalCreate(BaseModel):
     target_amount: float = Field(gt=0)
     deadline: Optional[str] = None
     status: Literal["active", "completed", "cancelled"] = "active"
+
+class GoalUpdate(BaseModel):
+    title: Optional[str] = None
+    target_amount: Optional[float] = Field(default=None, gt=0)
+    deadline: Optional[str] = None
+    status: Optional[Literal["active", "completed", "cancelled"]] = None
 
 
 class TransactionCreate(BaseModel):
@@ -190,6 +196,47 @@ def delete_goal(goal_id: str):
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Goal tidak ditemukan")
     return {"message": "Goal deleted"}
+
+@app.put("/goals/{goal_id}")
+def update_goal(goal_id: str, payload: GoalUpdate):
+    oid = parse_object_id(goal_id)
+    update_data = {k: v for k, v in payload.model_dump().items() if v is not None}
+    if not update_data:
+        raise HTTPException(status_code=400, detail="Tidak ada data yang dikirim untuk di-update")
+
+    result = goals_col.update_one({"_id": oid}, {"$set": update_data})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Goal tidak ditemukan")
+    return {"message": "Goal updated"}
+
+
+@app.delete("/goals/{goal_id}/savings/{saving_id}")
+def delete_goal_saving(goal_id: str, saving_id: str):
+    goal_oid = parse_object_id(goal_id)
+    saving_oid = parse_object_id(saving_id)
+
+    # 1. Cari setoran yang mau dihapus supaya tahu nominal amount-nya
+    goal = goals_col.find_one(
+        {"_id": goal_oid, "savings_history.saving_id": saving_oid},
+        {"savings_history.$": 1},
+    )
+    if not goal or not goal.get("savings_history"):
+        raise HTTPException(status_code=404, detail="Goal atau saving_id tidak ditemukan")
+
+    deleted_amount = goal["savings_history"][0]["amount"]
+
+    # 2. Hapus dari array ($pull) sekaligus kurangi current_amount ($inc negatif)
+    goals_col.update_one(
+        {"_id": goal_oid},
+        {
+            "$pull": {"savings_history": {"saving_id": saving_oid}},
+            "$inc": {"current_amount": -deleted_amount},
+        },
+    )
+    return {
+        "message": "Goal saving deleted",
+        "reduced_amount": deleted_amount,
+    }
 
 
 # ---------- TRANSACTIONS ----------
