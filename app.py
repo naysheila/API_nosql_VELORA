@@ -60,11 +60,20 @@ class UserCreate(BaseModel):
     email: str
     password_hash: str
 
+class UserUpdate(BaseModel):
+    name: Optional[str] = None
+    email: Optional[str] = None
+    password_hash: Optional[str] = None
+
 
 class CategoryCreate(BaseModel):
     user_id: str
     name: str
     type: Literal["income", "expense"]
+
+class CategoryUpdate(BaseModel):
+    name: Optional[str] = None
+    type: Optional[str] = None
 
 
 class GoalSavingCreate(BaseModel):
@@ -85,6 +94,10 @@ class GoalUpdate(BaseModel):
     deadline: Optional[str] = None
     status: Optional[Literal["active", "completed", "cancelled"]] = None
 
+class GoalSavingUpdate(BaseModel):
+    amount: Optional[float] = Field(default=None, gt=0)
+    note: Optional[str] = None
+
 
 class TransactionCreate(BaseModel):
     user_id: str
@@ -94,6 +107,13 @@ class TransactionCreate(BaseModel):
     description: Optional[str] = ""
     date: str  # contoh: "2026-12-18"
 
+class TransactionUpdate(BaseModel):
+    category_id: Optional[str] = None
+    type: Optional[str] = None
+    amount: Optional[float] = Field(default=None, gt=0)
+    description: Optional[str] = None
+    date: Optional[str] = None
+
 
 class BudgetAllocationCreate(BaseModel):
     user_id: str
@@ -101,6 +121,12 @@ class BudgetAllocationCreate(BaseModel):
     month: str  # contoh: "2026-12"
     limit_amount: float = Field(gt=0)
     spent_amount: float = Field(default=0, ge=0)
+
+class BudgetUpdate(BaseModel):
+    category_id: Optional[str] = None
+    month: Optional[str] = None
+    limit_amount: Optional[float] = Field(default=None, gt=0)
+    spent_amount: Optional[float] = Field(default=None, ge=0)
 
 
 # ---------- Health Check ----------
@@ -130,6 +156,34 @@ def create_user(payload: UserCreate):
 def list_users():
     return [serialize_doc(d) for d in users_col.find().sort("_id", -1)]
 
+@app.delete("/users/{user_id}")
+def delete_user(user_id: str):
+    oid = parse_object_id(user_id)
+    user = users_col.find_one({"_id": oid})
+    if not user:
+        raise HTTPException(status_code=404, detail="User tidak ditemukan")
+
+    # Cascade delete semua data yang berelasi dengan user_id
+    categories_col.delete_many({"user_id": oid})
+    goals_col.delete_many({"user_id": oid})
+    transactions_col.delete_many({"user_id": oid})
+    budgets_col.delete_many({"user_id": oid})
+
+    users_col.delete_one({"_id": oid})
+    return {"message": "User dan seluruh data terkait berhasil dihapus."}
+
+@app.put("/users/{user_id}")
+def update_user(user_id: str, payload: UserUpdate):
+    oid = parse_object_id(user_id)
+    update_data = payload.model_dump(exclude_none=True)
+    if not update_data:
+        raise HTTPException(status_code=400, detail="Tidak ada data yang diubah")
+
+    result = users_col.update_one({"_id": oid}, {"$set": update_data})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="User tidak ditemukan")
+    return {"message": "User berhasil diperbarui"}
+
 
 # ---------- CATEGORIES ----------
 @app.post("/categories", status_code=status.HTTP_201_CREATED)
@@ -145,6 +199,36 @@ def create_category(payload: CategoryCreate):
 def list_categories(user_id: Optional[str] = None):
     query = {"user_id": parse_object_id(user_id)} if user_id else {}
     return [serialize_doc(d) for d in categories_col.find(query).sort("_id", -1)]
+
+@app.put("/categories/{category_id}")
+def update_category(category_id: str, payload: CategoryUpdate):
+    oid = parse_object_id(category_id)
+    update_data = payload.model_dump(exclude_none=True)
+    if not update_data:
+        raise HTTPException(status_code=400, detail="Tidak ada data yang diubah")
+
+    result = categories_col.update_one({"_id": oid}, {"$set": update_data})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Kategori tidak ditemukan")
+    return {"message": "Kategori berhasil diperbarui"}
+
+@app.delete("/categories/{category_id}")
+def delete_category(category_id: str):
+    oid = parse_object_id(category_id)
+    if not categories_col.find_one({"_id": oid}):
+        raise HTTPException(status_code=404, detail="Kategori tidak ditemukan")
+
+    # Cek apakah kategori masih digunakan
+    used_in_tx = transactions_col.find_one({"category_id": oid})
+    used_in_budget = budgets_col.find_one({"category_id": oid})
+    if used_in_tx or used_in_budget:
+        raise HTTPException(
+            status_code=400,
+            detail="Kategori tidak bisa dihapus karena masih digunakan di transaksi atau budget"
+        )
+
+    categories_col.delete_one({"_id": oid})
+    return {"message": "Kategori berhasil dihapus"}
 
 
 # ---------- GOALS (Hybrid: goals_savings di-embed) ----------
@@ -238,6 +322,45 @@ def delete_goal_saving(goal_id: str, saving_id: str):
         "reduced_amount": deleted_amount,
     }
 
+@app.put("/goals/{goal_id}/savings/{saving_id}")
+def update_goal_saving(goal_id: str, saving_id: str, payload: GoalSavingUpdate):
+    g_oid = parse_object_id(goal_id)
+    goal = goals_col.find_one({"_id": g_oid})
+    if not goal:
+        raise HTTPException(status_code=404, detail="Goal tidak ditemukan")
+
+    # Cari item saving lama di dalam array savings_history
+    target_saving = next(
+        (s for s in goal.get("savings_history", []) if s.get("saving_id") == saving_id),
+        None
+    )
+    if not target_saving:
+        raise HTTPException(status_code=404, detail="Riwayat setoran tidak ditemukan")
+
+    update_fields = {}
+    inc_fields = {}
+
+    if payload.amount is not None:
+        diff = payload.amount - target_saving["amount"]
+        update_fields["savings_history.$.amount"] = payload.amount
+        inc_fields["current_amount"] = diff
+
+    if payload.note is not None:
+        update_fields["savings_history.$.note"] = payload.note
+
+    if not update_fields:
+        raise HTTPException(status_code=400, detail="Tidak ada data yang diubah")
+
+    mongo_update = {"$set": update_fields}
+    if inc_fields:
+        mongo_update["$inc"] = inc_fields
+
+    goals_col.update_one(
+        {"_id": g_oid, "savings_history.saving_id": saving_id},
+        mongo_update
+    )
+    return {"message": "Riwayat setoran berhasil diperbarui"}
+
 
 # ---------- TRANSACTIONS ----------
 @app.post("/transactions", status_code=status.HTTP_201_CREATED)
@@ -263,6 +386,21 @@ def delete_transaction(transaction_id: str):
         raise HTTPException(status_code=404, detail="Transaction tidak ditemukan")
     return {"message": "Transaction deleted"}
 
+@app.put("/transactions/{transaction_id}")
+def update_transaction(transaction_id: str, payload: TransactionUpdate):
+    oid = parse_object_id(transaction_id)
+    update_data = payload.model_dump(exclude_none=True)
+    if not update_data:
+        raise HTTPException(status_code=400, detail="Tidak ada data yang diubah")
+
+    if "category_id" in update_data:
+        update_data["category_id"] = parse_object_id(update_data["category_id"])
+
+    result = transactions_col.update_one({"_id": oid}, {"$set": update_data})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Transaksi tidak ditemukan")
+    return {"message": "Transaksi berhasil diperbarui"}
+
 
 # ---------- BUDGET ALLOCATIONS ----------
 @app.post("/budgets", status_code=status.HTTP_201_CREATED)
@@ -283,6 +421,30 @@ def list_budgets(user_id: Optional[str] = None, month: Optional[str] = None):
     if month:
         query["month"] = month
     return [serialize_doc(d) for d in budgets_col.find(query).sort("_id", -1)]
+
+@app.put("/budgets/{budget_id}")
+def update_budget(budget_id: str, payload: BudgetUpdate):
+    oid = parse_object_id(budget_id)
+    update_data = payload.model_dump(exclude_none=True)
+    if not update_data:
+        raise HTTPException(status_code=400, detail="Tidak ada data yang diubah")
+
+    if "category_id" in update_data:
+        update_data["category_id"] = parse_object_id(update_data["category_id"])
+
+    result = budgets_col.update_one({"_id": oid}, {"$set": update_data})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Budget tidak ditemukan")
+    return {"message": "Budget berhasil diperbarui"}
+
+
+@app.delete("/budgets/{budget_id}")
+def delete_budget(budget_id: str):
+    oid = parse_object_id(budget_id)
+    result = budgets_col.delete_one({"_id": oid})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Budget tidak ditemukan")
+    return {"message": "Budget berhasil dihapus"}
 
 
 if __name__ == "__main__":
